@@ -15,6 +15,7 @@ import streamlit.components.v1 as components
 from sklearn.model_selection import train_test_split
 
 from generate_report_graphs import (
+    FEATURE_BOUNDS_UCI_TYPICAL,
     FEATURE_COLUMNS,
     TARGET_COLUMN,
     UCI_ATTRIBUTE_SPECS,
@@ -332,30 +333,39 @@ def main() -> None:
     st.caption("Stacking ensemble · KNN impute · standardized inputs")
 
     path = _resolved_data_file()
-    if path is None:
-        st.error(
-            "No dataset found. Place the UCI **Concrete Compressive Strength** file under "
-            "`data/concrete.csv` or `data/Concrete_Data.xls` (see `data/` in the project folder)."
-        )
-        st.markdown(
-            "**Expected:** 8 mix inputs + compressive strength (MPa), 1030 rows — UCI format."
-        )
-        st.stop()
-
-    try:
-        df = load_concrete_dataset(path)
-    except Exception as e:
-        st.error(f"Failed to load data: {e}")
-        st.stop()
-
-    sig = dataset_content_signature(df)
     bundle = load_model_bundle()
-    if bundle is not None and bundle.get("data_signature") == sig:
+    df: pd.DataFrame | None = None
+    bounds: dict[str, dict[str, float]] | None = None
+
+    if bundle is not None and bundle.get("pipeline") is not None and bundle.get("metrics"):
         pipe = bundle["pipeline"]
         metrics = bundle["metrics"]
-        st.sidebar.success("Model cache: `stacking_concrete.joblib`")
+        bounds = bundle.get("feature_bounds") or FEATURE_BOUNDS_UCI_TYPICAL
+        st.sidebar.success("Using saved model — no dataset file needed")
+        source_caption = "`stacking_concrete.joblib` (project root or models/)"
     else:
-        pipe, metrics = train_on_dataframe(sig, df)
+        try:
+            df = load_concrete_dataset(path) if path is not None else load_concrete_dataset()
+        except FileNotFoundError:
+            st.error(
+                "No **`stacking_concrete.joblib`** (root or **`models/`**) and no dataset. "
+                "Add the joblib next to **`app.py`**, or **`concrete.csv`** / **`Concrete_Data.xls`**, or allow OpenML download."
+            )
+            st.stop()
+        except Exception as e:
+            st.error(f"Failed to load data: {e}")
+            st.stop()
+
+        sig = dataset_content_signature(df)
+        bundle2 = load_model_bundle()
+        if bundle2 is not None and bundle2.get("data_signature") == sig:
+            pipe = bundle2["pipeline"]
+            metrics = bundle2["metrics"]
+            bounds = bundle2.get("feature_bounds")
+            st.sidebar.success("Model cache matches dataset")
+        else:
+            pipe, metrics = train_on_dataframe(sig, df)
+        source_caption = path.name if path is not None else "OpenML (UCI mirror)"
 
     for _f in FEATURE_COLUMNS:
         if _f not in st.session_state:
@@ -364,18 +374,21 @@ def main() -> None:
         st.session_state.last_pred_mpa = None
 
     st.sidebar.markdown("**SOURCE**")
-    st.sidebar.caption(path.name)
+    st.sidebar.caption(source_caption)
+
+    b = bounds or (FEATURE_BOUNDS_UCI_TYPICAL if df is None else None)
 
     st.sidebar.markdown("**SAMPLE**")
-    if st.sidebar.button("Random row", help="Real mix from dataset"):
+    if df is not None and st.sidebar.button("Random row", help="Real mix from dataset"):
         samp = df[FEATURE_COLUMNS].sample(1, random_state=np.random.default_rng().integers(0, 2**31)).iloc[0]
         for name in FEATURE_COLUMNS:
             st.session_state[name] = format(float(samp[name]), ".6g")
         st.rerun()
-    if st.sidebar.button("Random range", help="Uniform within observed min/max"):
+    if st.sidebar.button("Random range", help="Uniform within min/max"):
         rng = np.random.default_rng()
+        ref = b if b is not None else {c: {"min": float(df[c].min()), "max": float(df[c].max())} for c in FEATURE_COLUMNS}
         for name in FEATURE_COLUMNS:
-            lo, hi = float(df[name].min()), float(df[name].max())
+            lo, hi = ref[name]["min"], ref[name]["max"]
             x = float(rng.uniform(lo, hi))
             st.session_state[name] = format(x, ".6g")
         st.rerun()
@@ -430,7 +443,11 @@ def main() -> None:
                     "Enter at least one mix value. With all fields empty, imputation is undefined for a single row."
                 )
             else:
-                for w in mix_design_warnings(row, df):
+                if df is not None:
+                    warns = mix_design_warnings(row, train_df=df)
+                else:
+                    warns = mix_design_warnings(row, feature_bounds=bounds or FEATURE_BOUNDS_UCI_TYPICAL)
+                for w in warns:
                     st.warning(w)
                 pred = float(pipe.predict(row)[0])
                 if not np.isfinite(pred):

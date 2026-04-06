@@ -5,9 +5,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py generate_report_graphs.py ./
-COPY data ./data
-COPY models ./models
+# Flat layout: drop app.py, generate_report_graphs.py, stacking_concrete.joblib, optional CSV, .streamlit in one folder.
+COPY . .
 
 EXPOSE 8501
 

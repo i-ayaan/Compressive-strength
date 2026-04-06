@@ -43,8 +43,8 @@ FEATURE_COLUMNS = [
 ]
 TARGET_COLUMN = "strength"
 REPORTS_DIR = Path(__file__).resolve().parent / "reports"
-MODEL_BUNDLE_PATH = Path(__file__).resolve().parent / "models" / "stacking_concrete.joblib"
-MODEL_REPORT_JSON = Path(__file__).resolve().parent / "models" / "stacking_concrete.report.json"
+MODEL_BUNDLE_NAME = "stacking_concrete.joblib"
+MODEL_REPORT_NAME = "stacking_concrete.report.json"
 
 # Official UCI attribute order (8 inputs + target). Internal column ids match loaders/UI.
 UCI_ATTRIBUTE_SPECS: list[tuple[str, str, str]] = [
@@ -85,6 +85,24 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent
 
 
+def model_bundle_search_paths() -> list[Path]:
+    """Flat repo root first (easy copy/upload), then legacy models/ folder."""
+    r = _project_root()
+    return [
+        r / MODEL_BUNDLE_NAME,
+        r / "models" / MODEL_BUNDLE_NAME,
+    ]
+
+
+def model_bundle_save_path() -> Path:
+    """Write next to app scripts by default so a single folder copy includes the bundle."""
+    return _project_root() / MODEL_BUNDLE_NAME
+
+
+def model_report_path_next_to(bundle_path: Path) -> Path:
+    return bundle_path.with_name(MODEL_REPORT_NAME)
+
+
 def _try_load_openml_concrete() -> pd.DataFrame | None:
     """Last resort: same 1030×9 UCI concrete set mirrored on OpenML (column order preserved)."""
     try:
@@ -119,10 +137,14 @@ def candidate_data_paths() -> list[Path]:
         paths.append(Path(env))
     paths.extend(
         [
+            # Flat layout (copy everything into one folder)
+            root / "concrete.csv",
+            root / "Concrete_Data.xls",
+            root / "Concrete_Compressive_Strength.csv",
+            # Nested layout (optional)
             root / "data" / "concrete.csv",
             root / "data" / "Concrete_Data.xls",
             root / "data" / "Concrete_Compressive_Strength.csv",
-            root / "concrete.csv",
         ]
     )
     return paths
@@ -200,8 +222,8 @@ def load_concrete_dataset(explicit_path: str | Path | None = None) -> pd.DataFra
 
     hint = "\n".join(f"  - {p}" for p in candidate_data_paths())
     msg = (
-        "Could not load the concrete dataset. Place the UCI file as data/concrete.csv "
-        "or set CONCRETE_DATA_PATH.\nTried:\n" + hint
+        "Could not load the concrete dataset. Put **`concrete.csv`** or **`Concrete_Data.xls`** "
+        "in the project folder (or under **`data/`**), or set **CONCRETE_DATA_PATH**.\nTried:\n" + hint
     )
     if last_err:
         raise FileNotFoundError(msg) from last_err
@@ -327,18 +349,45 @@ def dataset_content_signature(df: pd.DataFrame) -> str:
     return hashlib.sha256(payload.tobytes()).hexdigest()
 
 
-def mix_design_warnings(row: pd.DataFrame, train_df: pd.DataFrame) -> list[str]:
-    """Soft checks: negatives and values outside observed training range (extrapolation risk)."""
+def _feature_bounds_dict(df: pd.DataFrame) -> dict[str, dict[str, float]]:
+    return {c: {"min": float(df[c].min()), "max": float(df[c].max())} for c in FEATURE_COLUMNS}
+
+
+# Typical UCI concrete ranges (fallback if an old bundle has no stored bounds).
+FEATURE_BOUNDS_UCI_TYPICAL: dict[str, dict[str, float]] = {
+    "cement": {"min": 100.0, "max": 550.0},
+    "slag": {"min": 0.0, "max": 360.0},
+    "fly_ash": {"min": 0.0, "max": 200.0},
+    "water": {"min": 120.0, "max": 250.0},
+    "superplasticizer": {"min": 0.0, "max": 35.0},
+    "coarse_aggregate": {"min": 800.0, "max": 1150.0},
+    "fine_aggregate": {"min": 590.0, "max": 1000.0},
+    "age": {"min": 1.0, "max": 365.0},
+}
+
+
+def mix_design_warnings(
+    row: pd.DataFrame,
+    train_df: pd.DataFrame | None = None,
+    feature_bounds: dict[str, dict[str, float]] | None = None,
+) -> list[str]:
+    """Soft checks using full training frame or precomputed min/max bounds (for bundle-only deploy)."""
     out: list[str] = []
     r = row.iloc[0]
+    bounds_src = feature_bounds
+    if bounds_src is None and train_df is not None:
+        bounds_src = _feature_bounds_dict(train_df)
+    if bounds_src is None:
+        bounds_src = FEATURE_BOUNDS_UCI_TYPICAL
+
     for col in FEATURE_COLUMNS:
         v = r[col]
         if pd.isna(v):
             continue
         if v < 0:
             out.append(f"{col}: negative value ({v:g}) is not physical for this dataset.")
-        lo = float(train_df[col].min())
-        hi = float(train_df[col].max())
+        lo = bounds_src[col]["min"]
+        hi = bounds_src[col]["max"]
         if v < lo or v > hi:
             out.append(
                 f"{col}={v:g} is outside the training range [{lo:g}, {hi:g}] (extrapolation — less reliable)."
@@ -356,7 +405,8 @@ def save_model_bundle(
     df: pd.DataFrame,
 ) -> Path:
     """Persist a full-data fit for fast app startup; JSON sidecar for thesis / inspection."""
-    MODEL_BUNDLE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    out_path = model_bundle_save_path()
+    json_path = model_report_path_next_to(out_path)
     sig = dataset_content_signature(df)
     bundle = {
         "pipeline": pipeline,
@@ -364,26 +414,30 @@ def save_model_bundle(
         "metrics": {"train": train_metrics, "test": test_metrics},
         "importance": importance.reindex(FEATURE_COLUMNS).fillna(0.0).to_dict(),
         "n_samples": int(len(df)),
+        "feature_bounds": _feature_bounds_dict(df[FEATURE_COLUMNS]),
     }
-    joblib.dump(bundle, MODEL_BUNDLE_PATH)
+    joblib.dump(bundle, out_path)
     report = {
         "data_signature": sig,
         "n_samples": int(len(df)),
         "metrics": bundle["metrics"],
         "importance": bundle["importance"],
+        "feature_bounds": bundle["feature_bounds"],
     }
-    with open(MODEL_REPORT_JSON, "w", encoding="utf-8") as f:
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
-    return MODEL_BUNDLE_PATH
+    return out_path
 
 
 def load_model_bundle() -> dict | None:
-    if not MODEL_BUNDLE_PATH.exists():
-        return None
-    try:
-        return joblib.load(MODEL_BUNDLE_PATH)
-    except Exception:
-        return None
+    for p in model_bundle_search_paths():
+        if not p.exists():
+            continue
+        try:
+            return joblib.load(p)
+        except Exception:
+            continue
+    return None
 
 
 def main() -> None:
